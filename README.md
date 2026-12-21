@@ -81,3 +81,14 @@ npm run build       # dist/
 ```
 
 The dashboard points at the setup guide, `get-started/prompt.md`, and hydradb.com at the shorter `agents.mdx`. Both are in [hydra-db/mintlify-docs](https://github.com/hydra-db/mintlify-docs), and only there. A new `--agent` id or a changed command needs a change to that page too. The guide and what this tool prints are written as information, not as orders to an agent: some agents refuse text from outside that gives them orders.
+
+## Experiments and funnel events
+
+PostHog flags are read with `/decide` and the public project key already used on hydradb.com. A missing flag, a timeout, or `control` keeps today's behaviour. `HYDRADB_TELEMETRY=0` or `DO_NOT_TRACK=1` stops event capture.
+
+| Flag | Variants that change this tool |
+|---|---|
+| `exp-agent-claim-flow` | `email-first`: claimable setup needs the person's email. `claim-after-first-query`: the claim link is shown after the first successful `doctor` store and query; `claim` still makes a new link. |
+| `exp-signup-door` | `mcp-requires-signup`: no claimable database; setup uses `login`. `free-to-signup` and `try-without-account` do not change this tool. |
+
+The API already records `claimable_database_created` and `claimable_database_claimed` from `X-HydraDB-Client`. This tool also sends `claimable_agent_connected`, `claimable_context_stored` and `claimable_first_query`, with the flag variants as properties. Events never include an email, a claim link, a key, or a database name.

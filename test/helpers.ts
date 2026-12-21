@@ -8,7 +8,8 @@ export function sandbox(): { root: string; home: string; dir: string; env: Recor
   const home = path.join(root, "home");
   const dir = path.join(home, "app");
   fs.mkdirSync(dir, { recursive: true });
-  const env = { HYDRADB_HOME_OVERRIDE: home, HYDRADB_CONFIG_DIR: path.join(home, ".hydradb"), PATH: "" };
+  // Existing tests keep today's control path and make no PostHog call.
+  const env = { HYDRADB_HOME_OVERRIDE: home, HYDRADB_CONFIG_DIR: path.join(home, ".hydradb"), PATH: "", HYDRADB_TELEMETRY: "0" };
   return { root, home, dir, env, cleanup: () => fs.rmSync(root, { recursive: true, force: true }) };
 }
 

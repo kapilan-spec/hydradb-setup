@@ -12,7 +12,8 @@ import { display } from "./fsutil";
 import { LoginPending } from "./device";
 import { login, runWaiter, type LoginOptions } from "./login";
 import { WAITER_ENV, WindowPending, spawnWaiter } from "./window";
-import { formatInit, InitError, runInit, StartChoice } from "./init";
+import { EmailNeeded, formatInit, InitError, runInit, StartChoice } from "./init";
+import { hideClaimLink, loadExperiments } from "./analytics";
 import { formatDoctor, runDoctor } from "./doctor";
 import { runMcp } from "./mcp";
 import { resolveCreds } from "./creds";
@@ -88,14 +89,23 @@ const EMAIL_SHAPE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
  * so does closing the terminal. Only asked of a person at a terminal, never
  * of an agent running with -y.
  */
-async function askClaimEmail(io: Io): Promise<string | undefined> {
-  io.err("\nYour email address makes the claim link yours: HydraDB emails it to you, and only you can claim the database.\nWithout one, anyone who has the link can claim it.\n");
+async function askClaimEmail(io: Io, required = false): Promise<string | undefined> {
+  io.err(
+    required
+      ? "\nYour email address is needed: HydraDB emails the claim link to you, and only you can claim the database.\n"
+      : "\nYour email address makes the claim link yours: HydraDB emails it to you, and only you can claim the database.\nWithout one, anyone who has the link can claim it.\n",
+  );
   for (let tries = 0; tries < 3; tries++) {
-    const answer = (await io.prompt!("\nEmail (Enter to skip): "))?.trim();
-    if (!answer) return undefined;
+    const answer = (await io.prompt!(required ? "\nEmail: " : "\nEmail (Enter to skip): "))?.trim();
+    if (!answer) {
+      if (!required) return undefined;
+      io.err("An email address is needed to continue.\n");
+      continue;
+    }
     if (EMAIL_SHAPE.test(answer)) return answer;
-    io.err("That doesn't look like an email address. Type it again, or press Enter to skip.\n");
+    io.err(required ? "That doesn't look like an email address. Type it again.\n" : "That doesn't look like an email address. Type it again, or press Enter to skip.\n");
   }
+  if (required) return undefined;
   io.err("Going on without an email address.\n");
   return undefined;
 }
@@ -244,6 +254,7 @@ export async function run(argv: string[], io: Io): Promise<number> {
       case "init": {
         const interactive = io.isTTY && !json && flags.yes !== true;
         const say = (l: string) => io.err(l + "\n");
+        const experiments = await loadExperiments(io.env);
         const r = await runInit({
           dir,
           home,
@@ -267,15 +278,16 @@ export async function run(argv: string[], io: Io): Promise<number> {
           account: flags.account === true,
           plugin: flags.plugin === true,
           ask: interactive && io.prompt ? (q) => askAtTerminal(q, io) : undefined,
-          askEmail: interactive && io.prompt ? () => askClaimEmail(io) : undefined,
+          askEmail: interactive && io.prompt ? () => askClaimEmail(io, experiments.claimFlow === "email-first") : undefined,
           viaAgent,
           log: say,
+          experiments,
         });
         emit(formatInit(r, readLogin(io.env)?.workspace_name), r);
         return 0;
       }
       case "doctor": {
-        const r = await runDoctor({ dir, env: io.env, fetchFn: io.fetchFn, baseFlag: str(flags["base-url"]), viaAgent });
+        const r = await runDoctor({ dir, env: io.env, fetchFn: io.fetchFn, baseFlag: str(flags["base-url"]), viaAgent, experiments: await loadExperiments(io.env) });
         emit(formatDoctor(r), r);
         return r.ok ? 0 : 1;
       }
@@ -287,7 +299,9 @@ export async function run(argv: string[], io: Io): Promise<number> {
         // Only for a key this computer knows as a claimable one: status stays offline otherwise.
         const known = claimableRecord(io.env, c.apiKey);
         const temp = known && !known.claimed_by ? await lookUpClaimable(new HydraApi(c.baseUrl, c.apiKey!, io.fetchFn), io.env, c.apiKey!) : undefined;
-        const tempLines = !temp ? [] : temp.state === "expired" ? ["This database was deleted because nobody claimed it. Run init again for a new start."] : describeClaimable(temp, viaAgent);
+        const experiments = await loadExperiments(io.env);
+        const hide = hideClaimLink(experiments, io.env, keyIdOf(c.apiKey ?? ""));
+        const tempLines = !temp ? [] : temp.state === "expired" ? ["This database was deleted because nobody claimed it. Run init again for a new start."] : describeClaimable(temp, viaAgent, Date.now(), hide);
         const obj = {
           ok: true,
           signed_in: !!lg,
@@ -299,7 +313,7 @@ export async function run(argv: string[], io: Io): Promise<number> {
           key_from: c.from.apiKey,
           key_withheld: c.blocked,
           base_url: c.baseUrl,
-          ...(temp ? { claimable: { status: temp.state, expires_at: temp.record?.expires_at, claim_url: temp.record?.claim_url, claim_email: temp.record?.claim_email, claimed_by: temp.record?.claimed_by, tell_user: tempLines } } : {}),
+          ...(temp ? { claimable: { status: temp.state, expires_at: temp.record?.expires_at, claim_url: hide ? undefined : temp.record?.claim_url, claim_email: temp.record?.claim_email, claimed_by: temp.record?.claimed_by, tell_user: tempLines } } : {}),
           agents: tooling,
           project_keys: signIns(lg).flatMap((si) => si.project_keys ?? []).map((k) => ({ api_key_id: k.api_key_id, label: k.label, folder: display(k.folder, home, dir), created_at: k.created_at })),
         };
@@ -411,6 +425,12 @@ export async function run(argv: string[], io: Io): Promise<number> {
       const next = "A browser window is open for the user to approve in. The same login command, run again after that, finishes the sign-in without opening another window. If no window appeared, --no-browser gives a link and a code instead.";
       if (json) io.out(JSON.stringify({ ok: false, pending: true, next }, null, 2) + "\n");
       else io.err(`Not approved yet. ${next}\n`);
+      return EXIT_PENDING;
+    }
+    if (err instanceof EmailNeeded) {
+      const next = `${err.message} Example: npx -y @hydradb/setup@latest init -y --agent <id> --claimable --email <address>`;
+      if (json) io.out(JSON.stringify({ ok: false, need_email: true, error: err.message, next }, null, 2) + "\n");
+      else io.err(`${err.message}\n`);
       return EXIT_PENDING;
     }
     if (err instanceof StartChoice) {

@@ -6,9 +6,12 @@ import { BILLING_CODES, explainError, HydraApi, type FetchFn } from "./api";
 import { maskKey, type Env } from "./config";
 import { resolveCreds } from "./creds";
 import { describeClaimable, lookUpClaimable } from "./claimable";
+import { FUNNEL_EVENTS, hideClaimLink, loadExperiments, trackOnce, type Experiments } from "./analytics";
+import { keyIdOf } from "./config";
+import { CLAIM_AFTER_QUERY_HINT } from "./experiments";
 
 export type Check = { name: string; ok: boolean; detail: string };
-export type DoctorResult = { ok: boolean; checks: Check[]; round_trip_ms?: number };
+export type DoctorResult = { ok: boolean; checks: Check[]; round_trip_ms?: number; claim_prompt?: string[] };
 
 export const CHECK_COLLECTION = "hydradb-setup-check";
 
@@ -25,6 +28,7 @@ export async function runDoctor(o: {
   /** How long a database that was just made gets to become ready. */
   readyTimeoutMs?: number;
   now?: () => number;
+  experiments?: Experiments;
 }): Promise<DoctorResult> {
   const sleep = o.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
   const now = o.now ?? Date.now;
@@ -53,8 +57,14 @@ export async function runDoctor(o: {
   }
   checks.push({ name: "key", ok: true, detail: `valid (${maskKey(c.apiKey)}, from ${c.from.apiKey})` });
 
+  const experiments = o.experiments ?? (await loadExperiments(o.env));
+  const keyId = keyIdOf(c.apiKey);
+  let claimableLive = false;
   if (c.from.apiKey !== "login") {
-    const lines = describeClaimable(await lookUpClaimable(api, o.env, c.apiKey), o.viaAgent === true);
+    const looked = await lookUpClaimable(api, o.env, c.apiKey);
+    claimableLive = looked.state === "live" || (looked.state === "unknown" && !!looked.record);
+    const hide = hideClaimLink(experiments, o.env, keyId);
+    const lines = describeClaimable(looked, o.viaAgent === true, Date.now(), hide);
     if (lines.length) checks.push({ name: "owner", ok: true, detail: lines.join("\n  ") });
   }
 
@@ -123,6 +133,9 @@ export async function runDoctor(o: {
     return done(false);
   }
   checks.push({ name: "store", ok: true, detail: `memory stored in collection ${CHECK_COLLECTION}` });
+  if (claimableLive) {
+    await trackOnce(o.env, keyId, "context_stored", FUNNEL_EVENTS.contextStored, { workspace_id: undefined }, undefined, experiments);
+  }
 
   const q = await api.query(c.database, CHECK_COLLECTION, "What did hydradb doctor store?");
   if (!q.ok) {
@@ -136,11 +149,24 @@ export async function runDoctor(o: {
     return done(false, { round_trip_ms: ms });
   }
   checks.push({ name: "recall", ok: true, detail: `recalled (${hits} result${hits === 1 ? "" : "s"}), round trip ${ms} ms` });
-  return done(true, { round_trip_ms: ms });
+  let claim_prompt: string[] | undefined;
+  if (claimableLive) {
+    await trackOnce(o.env, keyId, "first_query", FUNNEL_EVENTS.firstQuery, {}, undefined, experiments);
+    if (experiments.claimFlow === "claim-after-first-query") {
+      const looked = await lookUpClaimable(api, o.env, c.apiKey);
+      claim_prompt = [
+        "HydraDB answered a query on this claimable database. Claim it to keep it.",
+        ...describeClaimable(looked, o.viaAgent === true),
+        CLAIM_AFTER_QUERY_HINT,
+      ];
+    }
+  }
+  return done(true, { round_trip_ms: ms, claim_prompt });
 }
 
 export function formatDoctor(r: DoctorResult): string {
   const lines = r.checks.map((c) => `${c.ok ? "✓" : "✗"} ${c.name}: ${c.detail}`);
   lines.push("", r.ok ? "HydraDB works from this folder." : "Something needs fixing (see above).");
+  if (r.claim_prompt?.length) lines.push("", ...r.claim_prompt);
   return lines.join("\n");
 }
