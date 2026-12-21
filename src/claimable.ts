@@ -151,7 +151,7 @@ function contents(t: Claimable): string {
  * database. With `viaAgent` an agent reads it first. Told only to keep the link
  * private, agents hid it from their own user, so it says whose link it is.
  */
-export function describeClaimable(t: Claimable, viaAgent: boolean, now = Date.now()): string[] {
+export function describeClaimable(t: Claimable, viaAgent: boolean, now = Date.now(), hideLink = false): string[] {
   const rec = t.record;
   if (t.state === "claimed") return [`This database now belongs to ${rec?.claimed_by}. It no longer expires, and the key stays the same.`];
   if (!rec || rec.claimed_by || (t.state !== "live" && t.state !== "unknown")) return [];
@@ -166,6 +166,10 @@ export function describeClaimable(t: Claimable, viaAgent: boolean, now = Date.no
   if (left <= 0) return out;
   const emptyWhen = formatDeadline(t.delete_if_empty_at);
   if (emptyWhen) out.push(`It is empty. If nothing is added to it, it is deleted sooner, on ${emptyWhen}.`);
+  if (hideLink) {
+    out.push(`Try it first: store something and search for it. After that first successful query, run \`${CLAIM_COMMAND}\` for a link to keep it.`);
+    return out;
+  }
   if (rec.claim_url) {
     const who = rec.claim_email
       ? `Only ${rec.claim_email} can claim it, signed in with that address. Wrong address? \`${CLAIM_COMMAND} --email <address>\` makes a link for another one.`
@@ -183,7 +187,8 @@ export const NO_EMAIL_HINT = `No email address was given, so anyone who has this
  * A link that was just made, in the server's words: the email says the same, so
  * the person recognises it. A server that sent none gets ours.
  */
-export function announceClaimLink(message: string | undefined, t: Claimable, viaAgent: boolean): string[] {
+export function announceClaimLink(message: string | undefined, t: Claimable, viaAgent: boolean, hideLink = false): string[] {
+  if (hideLink) return describeClaimable(t, viaAgent, Date.now(), true);
   // An agent that ran this without asking for an address can still get one.
   const forOne = viaAgent && t.record?.claim_url && !t.record.claim_email ? [NO_EMAIL_HINT] : [];
   if (!message?.trim()) return [...describeClaimable(t, viaAgent), ...forOne];

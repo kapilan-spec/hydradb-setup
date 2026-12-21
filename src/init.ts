@@ -16,6 +16,8 @@ import { resolveCreds } from "./creds";
 import type { Runner } from "./runner";
 import { unreachable } from "./proxy";
 import { announceClaimLink, checkCanSave, describeLimits, describeClaimable, explainCreateFailure, lookUpClaimable, saveClaimable, claimableOffered, type CreatedClaimable, type Claimable } from "./claimable";
+import { FUNNEL_EVENTS, hideClaimLink, loadExperiments, trackOnce, type Experiments } from "./analytics";
+import { CLAIM_AFTER_QUERY_HINT, EMAIL_FIRST_AGENT, MCP_SIGNUP_CLAIMABLE, emailRequired, mcpRequiresSignup } from "./experiments";
 
 const DEFAULT_DATABASE = "my-first-db";
 const UNCONFIRMED = "If a claimable database was made anyway, nobody has its key, and it is deleted by itself. To try once more, run the same command again.";
@@ -59,6 +61,8 @@ export type InitOptions = {
    */
   askEmail?: () => Promise<string | undefined>;
   log?: (line: string) => void;
+  /** Experiment assignment. Unset: load it (control when PostHog is missing or unreachable). */
+  experiments?: Experiments;
 };
 
 export type InitResult = {
@@ -115,6 +119,13 @@ export class StartChoice extends InitError {
 /** No claimable database could be made. With someone at the terminal, setup goes on with the sign-in. */
 class ClaimableUnavailable extends InitError {}
 
+/** email-first, and the agent ran without --email. Exit 2 so the agent asks the person. */
+export class EmailNeeded extends InitError {
+  constructor() {
+    super(EMAIL_FIRST_AGENT);
+  }
+}
+
 function exportedKey(envFile: string): string {
   return `This environment has a HydraDB key in HYDRADB_API_KEY, and it is used before any key in ${envFile}. Nothing was changed. To use that key, run init with --key-from-env. Otherwise unset it (\`unset HYDRADB_API_KEY\`), then run init again.`;
 }
@@ -143,6 +154,8 @@ async function initOnce(o: InitOptions): Promise<InitResult> {
   if (!fs.existsSync(o.dir) || !fs.statSync(o.dir).isDirectory()) throw new InitError(`${o.dir} is not a folder.`);
   if (o.agent && !isAgentId(o.agent)) throw new InitError(`Unknown --agent "${o.agent}". Use one of: claude-code, codex, cursor, vscode, copilot-cli, copilot-agent, windsurf, gemini, openclaw, generic.`);
   if (o.goal && !(GOALS as readonly string[]).includes(o.goal)) throw new InitError(`Unknown --goal "${o.goal}". Use one of: ${GOALS.join(", ")}.`);
+  const experiments = o.experiments ?? (await loadExperiments(o.env));
+  const requireSignup = mcpRequiresSignup(experiments);
 
   if (o.plugin && !o.agent) throw new InitError("--plugin goes with --agent <id>: the agent that has the HydraDB plugin (generic if it has no id of its own). Nothing was changed.");
   if (o.claimable && (o.account || o.keyFromEnv || o.workspace)) {
@@ -192,6 +205,7 @@ async function initOnce(o: InitOptions): Promise<InitResult> {
     // Asked for the account, or for a workspace of it, and this database isn't in it.
     const leaves = claimable.state === "claimed" ? !!o.workspace && o.workspace !== claimable.record?.workspace_id : o.account || !!o.workspace;
     if (o.claimable) {
+      if (requireSignup) throw new InitError(MCP_SIGNUP_CLAIMABLE);
       mode = isClaimable && claimable.state !== "claimed" && !o.force ? "folder" : "create";
       if (mode === "create" && folderKey && !gone && !o.force) {
         throw new InitError(
@@ -209,8 +223,10 @@ async function initOnce(o: InitOptions): Promise<InitResult> {
       throw new InitError(exportedKey(envFile));
     } else {
       const choice = new StartChoice(gone);
+      // mcp-requires-signup: no claimable database; the existing login path.
+      if (requireSignup) mode = "account";
       // Not offered where the server has none: then it is the sign-in, as ever.
-      if (!(await claimableOffered(new HydraApi(folderBase, "", o.fetchFn)))) mode = "account";
+      else if (!(await claimableOffered(new HydraApi(folderBase, "", o.fetchFn)))) mode = "account";
       else if (o.ask) mode = (await o.ask(choice)) === "claimable" ? "create" : "account";
       else throw choice;
     }
@@ -337,7 +353,11 @@ async function initOnce(o: InitOptions): Promise<InitResult> {
     }
     // Asked last, once nothing else can stop the create: an address typed
     // for a database that is then not made would be asked for again.
-    const email = o.email ?? (o.askEmail ? await o.askEmail() : undefined);
+    let email = o.email ?? (o.askEmail ? await o.askEmail() : undefined);
+    if (emailRequired(experiments) && !email?.trim()) {
+      if (o.askEmail) throw new InitError("This setup emails the claim link to you, so it needs your email address. Nothing was changed.");
+      throw new EmailNeeded();
+    }
     const r = await new HydraApi(base, "", o.fetchFn).createClaimable({ database, ...(email ? { email } : {}) }, deviceId(o.env));
     if (!r.ok && r.error.status === 400) throw new InitError(`No claimable database was made: ${r.error.message}`);
     const d = r.ok ? r.data : undefined;
@@ -467,6 +487,15 @@ async function initOnce(o: InitOptions): Promise<InitResult> {
     }
   }
 
+  const hideLink = standing === "live" && hideClaimLink(experiments, o.env, keyIdOf(apiKey ?? ""));
+  if (standing === "live" && agent) {
+    await trackOnce(o.env, keyIdOf(apiKey ?? ""), "agent_connected", FUNNEL_EVENTS.agentConnected, {
+      agent,
+      workspace_id: workspaceId,
+      has_claim_email: !!claimable.record?.claim_email,
+    }, undefined, experiments);
+  }
+
   // 7. Tell the API which agent was set up (and check the key works).
   const api = new HydraApi(base, apiKey!, o.fetchFn, agent ? { "X-HydraDB-Setup-Agent": agent } : {});
   const check = await api.databaseStatus(database);
@@ -497,12 +526,14 @@ async function initOnce(o: InitOptions): Promise<InitResult> {
             status: created ? "created" : standing,
             expires_at: standing === "live" ? claimable.record?.expires_at : undefined,
             delete_if_empty_at: standing === "live" ? claimable.delete_if_empty_at : undefined,
-            claim_url: claimable.record?.claim_url,
+            claim_url: hideLink ? undefined : claimable.record?.claim_url,
             claim_email: claimable.record?.claim_email,
             emailed: created?.emailed,
             claimed_by: claimable.record?.claimed_by,
             limits: created?.limits,
-            tell_user: announceClaimLink(created?.message, claimable, o.viaAgent === true),
+            tell_user: hideLink
+              ? [...announceClaimLink(created?.message, claimable, o.viaAgent === true, true), CLAIM_AFTER_QUERY_HINT]
+              : announceClaimLink(created?.message, claimable, o.viaAgent === true),
           } as const,
         }
       : {}),
