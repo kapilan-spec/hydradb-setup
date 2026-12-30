@@ -45,6 +45,8 @@ export type InitOptions = {
   claimable?: boolean;
   /** --email: the only person who can claim the new database. They get the link by email too. */
   email?: string;
+  /** --ref / HYDRADB_REF: sent with the create when it is a usable id. */
+  ref?: string;
   /** --plugin: also write the key file that HydraDB's coding-agent plugins read. */
   plugin?: boolean;
   /** --account: the HydraDB account, also where the folder has a claimable database. */
@@ -55,7 +57,7 @@ export type InitOptions = {
   ask?: (q: StartChoice) => Promise<"claimable" | "account">;
   /**
    * Asks the person at the terminal for the address the claim link is for,
-   * when --email gave none. Undefined answer: go on without one.
+   * when --email gave none. Undefined answer: no database is made.
    */
   askEmail?: () => Promise<string | undefined>;
   log?: (line: string) => void;
@@ -97,6 +99,17 @@ export type InitResult = {
 };
 
 export class InitError extends Error {}
+
+/**
+ * A new claimable database, and nobody said whose it is. HydraDB makes none
+ * without the person's email address. An agent stops here, asks the person,
+ * and runs the command again with the answer.
+ */
+export class EmailNeeded extends InitError {
+  constructor() {
+    super("A claimable database is made for one person, so it needs their email address in --email: the claim link is emailed to them, and only they can claim the database.");
+  }
+}
 
 /** No key and no sign-in: the person picks how to start. */
 export class StartChoice extends InitError {
@@ -226,6 +239,11 @@ async function initOnce(o: InitOptions): Promise<InitResult> {
       apiKey = mode === "folder" ? folderKey : undefined;
     }
   }
+  // Whose the new database is gets settled before it is made, and before any
+  // file changes: HydraDB makes none without an address, and the same command
+  // with the answer then starts clean. A person at a terminal is asked here.
+  const claimEmail = mode === "create" ? (o.email ?? (o.askEmail ? await o.askEmail() : undefined)) : undefined;
+  if (mode === "create" && !claimEmail) throw new EmailNeeded();
   // A claimable database this folder used, and won't use any more.
   const dropped = mode !== "folder" && (claimable.state === "expired" || !!claimable.record) ? claimable : undefined;
   if (dropped && dropped.state !== "expired" && dropped.record) {
@@ -335,10 +353,7 @@ async function initOnce(o: InitOptions): Promise<InitResult> {
     } catch (err) {
       throw new InitError(`A claimable database's key and link couldn't be saved here, so none was made: ${(err as Error).message}`);
     }
-    // Asked last, once nothing else can stop the create: an address typed
-    // for a database that is then not made would be asked for again.
-    const email = o.email ?? (o.askEmail ? await o.askEmail() : undefined);
-    const r = await new HydraApi(base, "", o.fetchFn).createClaimable({ database, ...(email ? { email } : {}) }, deviceId(o.env));
+    const r = await new HydraApi(base, "", o.fetchFn).createClaimable({ database, email: claimEmail!, ...(o.ref ? { ref: o.ref } : {}) }, deviceId(o.env));
     if (!r.ok && r.error.status === 400) throw new InitError(`No claimable database was made: ${r.error.message}`);
     const d = r.ok ? r.data : undefined;
     if (!d?.api_key || !d.database) {

@@ -222,6 +222,11 @@ export function explainCreateFailure(e: ApiError): { why: string; sure: boolean;
       : d.limit === "network_day" ? "your network (everyone who shares your IP address) has made all it can in 24 hours"
       : "none are left for now";
     const when = formatDeadline(typeof d.resets_at === "string" ? d.resets_at : undefined);
+    // The one limit the person can lift: they already have an unclaimed one.
+    if (d.limit === "email") {
+      const one = "this email address already has a claimable database that nobody has claimed, and a person can have one at a time. Claim that one with the link HydraDB emailed to the address (`npx -y @hydradb/setup@latest claim` in its folder makes a new link)";
+      return { why: when ? `${one}. Unclaimed, it is deleted on ${when}, and another can be made then` : one, sure: true, signUp: typeof d.sign_up_url === "string" ? d.sign_up_url : undefined };
+    }
     return { why: when ? `${why}. The next one can be made on ${when}` : why, sure: true, signUp: typeof d.sign_up_url === "string" ? d.sign_up_url : undefined };
   }
   if (e.status === 429) return { why: "too many requests just now", sure: true };

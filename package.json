@@ -1,6 +1,6 @@
 {
   "name": "@hydradb/setup",
-  "version": "0.3.6",
+  "version": "0.3.9",
   "description": "Set up HydraDB in a project and in your coding agent, with no account needed first: makes a claimable database and a key, then adds the SDK, MCP and skills.",
   "license": "Apache-2.0",
   "repository": {

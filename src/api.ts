@@ -41,7 +41,7 @@ export type ApiResult<T> = { ok: true; status: number; data: T } | { ok: false; 
  * How the tool names itself to HydraDB, as "<name>/<version>". It used to say
  * hydradb-cli, which is the Python CLI's name, so the two looked like one.
  */
-export const CLIENT = "hydradb-setup/0.3.6";
+export const CLIENT = "hydradb-setup/0.3.9";
 export const USER_AGENT = CLIENT;
 
 export class HydraApi {
@@ -112,7 +112,7 @@ export class HydraApi {
   }
 
   /** Never repeated by itself: a create whose answer was lost may have been done. */
-  createClaimable(body: { database?: string; email?: string }, device?: string) {
+  createClaimable(body: { database?: string; email?: string; ref?: string }, device?: string) {
     return this.request<CreatedClaimable>("POST", "/databases/claimable", { json: body, headers: device ? { "X-HydraDB-Device": device } : undefined });
   }
 
